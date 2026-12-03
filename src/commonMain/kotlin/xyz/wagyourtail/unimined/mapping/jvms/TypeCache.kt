@@ -1,5 +1,8 @@
 package xyz.wagyourtail.unimined.mapping.jvms
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+
 /**
  * Shared parse-result cache for [Type] implementations.
  *
@@ -21,6 +24,7 @@ object TypeCache {
     var maxSize: Int = 0
 
     private val delegate = LinkedHashMap<Pair<Any, String>, Any>()
+    private val sync = SynchronizedObject()
 
     /**
      * Returns the cached value for ([tag], [key]), computing and storing it on miss.
@@ -33,29 +37,35 @@ object TypeCache {
         val max = maxSize
         val cacheKey = tag to key
         if (max < 0) return compute(key)
-        var value = delegate[cacheKey] as V?
-        if (value == null) {
-            value = compute(key)
-            delegate[cacheKey] = value
-            if (max > 0 && delegate.size > max) {
-                delegate.remove(delegate.keys.first())
+        // process-global table hit from parallel remap workers (ForkJoinPool)
+        // and parallel artifact-transform executions — an unguarded
+        // LinkedHashMap corrupts under concurrent put/treeify
+        // (LinkedHashMap$Entry/HashMap$TreeNode cast crashes)
+        return synchronized(sync) {
+            var value = delegate[cacheKey] as V?
+            if (value == null) {
+                value = compute(key)
+                delegate[cacheKey] = value
+                if (max > 0 && delegate.size > max) {
+                    delegate.remove(delegate.keys.first())
+                }
+            } else if (max > 0) {
+                // LRU touch: reinsert at the end
+                delegate.remove(cacheKey)
+                delegate[cacheKey] = value
             }
-        } else if (max > 0) {
-            // LRU touch: reinsert at the end
-            delegate.remove(cacheKey)
-            delegate[cacheKey] = value
+            value
         }
-        return value
     }
 
     /**
      * Removes all entries.
      */
-    fun clear() = delegate.clear()
+    fun clear() = synchronized(sync) { delegate.clear() }
 
     /**
      * Current entry count, for debugging/profiling.
      */
-    val size: Int get() = delegate.size
+    val size: Int get() = synchronized(sync) { delegate.size }
 
 }
